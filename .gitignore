@@ -1,0 +1,19 @@
+# Private user records and generated files
+data/
+*.db
+*.db-wal
+*.db-shm
+probe_*
+setup_result.txt
+
+# Local dependencies and Python output
+vendor/
+__pycache__/
+*.py[cod]
+.venv/
+
+# Editor and OS files
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
