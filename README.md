@@ -5,6 +5,7 @@ A private, local-first Windows dashboard for internet usage, system health, hard
 ## Features
 
 - Live download/upload speed and daily totals
+- On-demand speed test for ping, download, upload, and test data used
 - Accurate per-application network usage through Windows ETW
 - Active-application time and daily CSV records
 - CPU, RAM, disk, process, temperature, and SMART-style drive details
@@ -34,13 +35,14 @@ powershell -ExecutionPolicy Bypass -File .\Install.ps1
 
 ## Privacy
 
-All records remain in the local `data` folder. The application does not upload usage history. Public-IP lookup uses `api.ipify.org`, and the connectivity check opens a short TCP connection to Cloudflare `1.1.1.1`.
+All records remain in the local `data` folder. The application does not upload usage history. Public-IP lookup uses `api.ipify.org`, and the connectivity check opens a short TCP connection to Cloudflare `1.1.1.1`. The optional speed test sends and receives sample data through Cloudflare's public speed-test service only when you click **Start speed test**.
 
 The `data` folder, databases, temporary traces, and local dependencies are excluded from Git. Never publish your local database.
 
 ## Measurement notes
 
 - Per-app network bytes come from Windows kernel ETW events and require elevated background access.
+- Speed-test results are practical real-world checks, similar in purpose to Ookla/Fast.com, but can vary by server route, Wi-Fi conditions, VPN, and current network load.
 - Component wattage is measured only when hardware exposes a supported sensor. Other wattage—including monitors, motherboard, RAM, and most drives—is clearly labelled as an estimate.
 - Temperature and SMART counters vary by hardware and driver. Missing values appear as **Not exposed**.
 

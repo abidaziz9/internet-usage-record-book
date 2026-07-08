@@ -39,6 +39,10 @@ def human_speed(value):
     return f"{human_bytes(value)}/s"
 
 
+def human_mbps(value):
+    return f"{float(value or 0) / 1_000_000:.2f} Mbps"
+
+
 def human_time(seconds):
     seconds = int(seconds or 0)
     hours, seconds = divmod(seconds, 3600)
@@ -60,6 +64,15 @@ class Store:
         self.db.execute("""CREATE TABLE IF NOT EXISTS power_usage (
             day TEXT NOT NULL, component TEXT NOT NULL, watt_hours REAL NOT NULL DEFAULT 0,
             PRIMARY KEY(day, component))""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS speed_tests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at TEXT NOT NULL,
+            ping_ms REAL,
+            download_bps REAL NOT NULL DEFAULT 0,
+            upload_bps REAL NOT NULL DEFAULT 0,
+            downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+            uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+            note TEXT NOT NULL DEFAULT '')""")
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(app_usage)")}
         if "downloaded" not in columns:
             self.db.execute("ALTER TABLE app_usage ADD COLUMN downloaded INTEGER NOT NULL DEFAULT 0")
@@ -106,6 +119,18 @@ class Store:
     def power_today(self, day):
         return dict(self.db.execute("SELECT component, watt_hours FROM power_usage WHERE day=?", (day,)).fetchall())
 
+    def add_speed_test(self, ping_ms, download_bps, upload_bps, downloaded_bytes, uploaded_bytes, note):
+        self.db.execute("""INSERT INTO speed_tests(
+            started_at, ping_ms, download_bps, upload_bps, downloaded_bytes, uploaded_bytes, note)
+            VALUES(?,?,?,?,?,?,?)""", (dt.datetime.now().isoformat(timespec="seconds"), ping_ms,
+                                       download_bps, upload_bps, downloaded_bytes, uploaded_bytes, note))
+        self.db.commit()
+
+    def speed_tests(self, limit=30):
+        return self.db.execute("""SELECT started_at, ping_ms, download_bps, upload_bps,
+            downloaded_bytes, uploaded_bytes, note FROM speed_tests
+            ORDER BY started_at DESC LIMIT ?""", (limit,)).fetchall()
+
     def close(self):
         self.db.close()
 
@@ -135,6 +160,8 @@ class MonitorApp(tk.Tk):
         self.connection_queue = queue.Queue()
         self.connection_status = {"online": True, "latency": None}
         self.last_connection_check = 0
+        self.speedtest_queue = queue.Queue()
+        self.speedtest_running = False
         self.cost_rate = 8.0
         self.running = True
         self._style()
@@ -242,14 +269,17 @@ class MonitorApp(tk.Tk):
         self.health = ttk.Frame(tabs, padding=8)
         self.power = ttk.Frame(tabs, padding=8)
         self.insights = ttk.Frame(tabs, padding=8)
+        self.speedtest = ttk.Frame(tabs, padding=8)
         tabs.add(self.dashboard, text="Live dashboard")
         tabs.add(self.records, text="Record book")
+        tabs.add(self.speedtest, text="Speed test")
         tabs.add(self.health, text="System health")
         tabs.add(self.power, text="Power monitor")
         tabs.add(self.insights, text="Insights & alerts")
         tabs.bind("<<NotebookTabChanged>>", lambda _e: self._refresh_records())
         self._dashboard_ui()
         self._records_ui()
+        self._speedtest_ui()
         self._health_ui()
         self._power_ui()
         self._insights_ui()
@@ -316,6 +346,161 @@ class MonitorApp(tk.Tk):
         for column in ("down", "up", "total", "time"):
             self.history_apps.column(column, width=125, anchor="center")
         self.history_apps.pack(fill="both", expand=True)
+
+    def _speedtest_ui(self):
+        cards = ttk.Frame(self.speedtest)
+        cards.pack(fill="x", pady=(4, 14))
+        for i in range(4): cards.columnconfigure(i, weight=1)
+        self.test_ping = self._card(cards, "PING", 0)
+        self.test_down = self._card(cards, "DOWNLOAD SPEED", 1)
+        self.test_up = self._card(cards, "UPLOAD SPEED", 2)
+        self.test_data = self._card(cards, "DATA USED BY TEST", 3)
+
+        panel = tk.Frame(self.speedtest, bg="#182438", padx=16, pady=12,
+                         highlightthickness=1, highlightbackground="#263854")
+        panel.pack(fill="x", pady=(0, 13))
+        tk.Label(panel, text=("Run an on-demand internet speed test. It downloads and uploads sample data, "
+                              "then saves the result here for comparison later."),
+                 bg="#182438", fg="#dbeafe", font=("Segoe UI", 10), wraplength=650,
+                 justify="left").pack(side="left", fill="x", expand=True, anchor="w")
+        self.speedtest_button = ttk.Button(panel, text="Start speed test", style="Accent.TButton",
+                                           command=self._start_speed_test)
+        self.speedtest_button.pack(side="right", padx=(12, 0))
+
+        self.speedtest_status = tk.Label(self.speedtest, text="Ready. Test may use around 30-80 MB depending on speed.",
+                                         bg="#101827", fg="#91a4bd", font=("Segoe UI", 10))
+        self.speedtest_status.pack(anchor="w", pady=(0, 9))
+
+        ttk.Label(self.speedtest, text="Saved speed test history", font=("Segoe UI Semibold", 13)).pack(anchor="w", pady=(4, 7))
+        history_box = ttk.Frame(self.speedtest)
+        history_box.pack(fill="both", expand=True)
+        self.speedtest_tree = ttk.Treeview(history_box, columns=("time", "ping", "down", "up", "data", "note"),
+                                           show="headings", height=13)
+        for key, title in (("time", "Time"), ("ping", "Ping"), ("down", "Download"),
+                           ("up", "Upload"), ("data", "Data used"), ("note", "Note")):
+            self.speedtest_tree.heading(key, text=title)
+        self.speedtest_tree.column("time", width=170, anchor="center")
+        self.speedtest_tree.column("ping", width=90, anchor="center")
+        self.speedtest_tree.column("down", width=130, anchor="center")
+        self.speedtest_tree.column("up", width=130, anchor="center")
+        self.speedtest_tree.column("data", width=130, anchor="center")
+        self.speedtest_tree.column("note", width=310)
+        speed_scroll = ttk.Scrollbar(history_box, orient="vertical", command=self.speedtest_tree.yview)
+        self.speedtest_tree.configure(yscrollcommand=speed_scroll.set)
+        self.speedtest_tree.pack(side="left", fill="both", expand=True)
+        speed_scroll.pack(side="right", fill="y")
+        self._refresh_speedtest_history()
+
+    def _start_speed_test(self):
+        if self.speedtest_running:
+            return
+        self.speedtest_running = True
+        self.speedtest_button.config(state="disabled")
+        self.test_ping.config(text="Testing...")
+        self.test_down.config(text="—")
+        self.test_up.config(text="—")
+        self.test_data.config(text="—")
+        self.speedtest_status.config(text="Testing ping...", fg="#93c5fd")
+        threading.Thread(target=self._speedtest_worker, daemon=True).start()
+
+    def _speedtest_worker(self):
+        downloaded = 0
+        uploaded = 0
+        ping_ms = None
+        download_bps = 0
+        upload_bps = 0
+        notes = []
+        base = "https://speed.cloudflare.com"
+        try:
+            samples = []
+            for _ in range(3):
+                start = time.perf_counter()
+                with socket.create_connection(("speed.cloudflare.com", 443), timeout=4):
+                    samples.append((time.perf_counter() - start) * 1000)
+                time.sleep(.15)
+            ping_ms = min(samples) if samples else None
+            self.speedtest_queue.put(("progress", "Downloading sample data...", ping_ms, None, None, downloaded, uploaded))
+        except Exception as exc:
+            notes.append(f"Ping failed: {type(exc).__name__}")
+            self.speedtest_queue.put(("progress", "Ping unavailable, trying download...", None, None, None, downloaded, uploaded))
+
+        try:
+            started = time.perf_counter()
+            url = f"{base}/__down?bytes=80000000&cachebust={int(time.time())}"
+            with urllib.request.urlopen(url, timeout=15) as response:
+                while time.perf_counter() - started < 8:
+                    chunk = response.read(1024 * 256)
+                    if not chunk:
+                        break
+                    downloaded += len(chunk)
+                    elapsed = max(.1, time.perf_counter() - started)
+                    download_bps = downloaded * 8 / elapsed
+                    self.speedtest_queue.put(("progress", "Measuring download speed...", ping_ms, download_bps,
+                                              None, downloaded, uploaded))
+            elapsed = max(.1, time.perf_counter() - started)
+            download_bps = downloaded * 8 / elapsed
+        except Exception as exc:
+            notes.append(f"Download failed: {type(exc).__name__}")
+
+        self.speedtest_queue.put(("progress", "Uploading sample data...", ping_ms, download_bps, None, downloaded, uploaded))
+        try:
+            payload = os.urandom(2 * 1024 * 1024)
+            started = time.perf_counter()
+            attempts = 0
+            while time.perf_counter() - started < 8 and attempts < 12:
+                attempts += 1
+                request = urllib.request.Request(f"{base}/__up", data=payload, method="POST")
+                request.add_header("Content-Type", "application/octet-stream")
+                with urllib.request.urlopen(request, timeout=12) as response:
+                    response.read(1024)
+                uploaded += len(payload)
+                elapsed = max(.1, time.perf_counter() - started)
+                upload_bps = uploaded * 8 / elapsed
+                self.speedtest_queue.put(("progress", "Measuring upload speed...", ping_ms, download_bps,
+                                          upload_bps, downloaded, uploaded))
+            elapsed = max(.1, time.perf_counter() - started)
+            upload_bps = uploaded * 8 / elapsed if uploaded else 0
+        except Exception as exc:
+            notes.append(f"Upload failed: {type(exc).__name__}")
+
+        note = "; ".join(notes) if notes else "Cloudflare speed test"
+        self.speedtest_queue.put(("done", note, ping_ms, download_bps, upload_bps, downloaded, uploaded))
+
+    def _handle_speedtest_queue(self):
+        changed = False
+        while True:
+            try:
+                kind, message, ping_ms, download_bps, upload_bps, downloaded, uploaded = self.speedtest_queue.get_nowait()
+            except queue.Empty:
+                break
+            changed = True
+            self.test_ping.config(text=f"{ping_ms:.0f} ms" if ping_ms is not None else "—")
+            self.test_down.config(text=human_mbps(download_bps) if download_bps else "—")
+            self.test_up.config(text=human_mbps(upload_bps) if upload_bps else "—")
+            self.test_data.config(text=human_bytes(downloaded + uploaded))
+            if kind == "done":
+                self.store.add_speed_test(ping_ms, download_bps, upload_bps, downloaded, uploaded, message)
+                self.speedtest_status.config(text=f"Finished. {message}", fg="#86efac" if download_bps or upload_bps else "#fca5a5")
+                self.speedtest_button.config(state="normal")
+                self.speedtest_running = False
+            else:
+                self.speedtest_status.config(text=message, fg="#93c5fd")
+        if changed:
+            self._refresh_speedtest_history()
+
+    def _refresh_speedtest_history(self):
+        if not hasattr(self, "speedtest_tree"):
+            return
+        self.speedtest_tree.delete(*self.speedtest_tree.get_children())
+        for started_at, ping_ms, down_bps, up_bps, down_bytes, up_bytes, note in self.store.speed_tests():
+            display_time = started_at.replace("T", " ")
+            self.speedtest_tree.insert("", "end", values=(
+                display_time,
+                f"{ping_ms:.0f} ms" if ping_ms is not None else "—",
+                human_mbps(down_bps),
+                human_mbps(up_bps),
+                human_bytes(down_bytes + up_bytes),
+                note or "—"))
 
     def _health_ui(self):
         cards = ttk.Frame(self.health)
@@ -746,6 +931,7 @@ class MonitorApp(tk.Tk):
                                   fg="#86efac" if self.network_status.endswith("active") else "#fca5a5")
         self.last_io, self.last_tick = current, now
         self._fill_apps(self.today_apps, day)
+        self._handle_speedtest_queue()
         try:
             while True: self.hardware_info = self.hardware_queue.get_nowait()
         except queue.Empty:
