@@ -129,6 +129,7 @@ class Store:
     def speed_tests(self, limit=30):
         return self.db.execute("""SELECT started_at, ping_ms, download_bps, upload_bps,
             downloaded_bytes, uploaded_bytes, note FROM speed_tests
+            WHERE downloaded_bytes > 0 OR uploaded_bytes > 0 OR download_bps > 0 OR upload_bps > 0
             ORDER BY started_at DESC LIMIT ?""", (limit,)).fetchall()
 
     def close(self):
@@ -427,7 +428,8 @@ class MonitorApp(tk.Tk):
         try:
             started = time.perf_counter()
             url = f"{base}/__down?bytes=80000000&cachebust={int(time.time())}"
-            with urllib.request.urlopen(url, timeout=15) as response:
+            request = urllib.request.Request(url, headers={"User-Agent": "InternetUsageRecordBook/1.0"})
+            with urllib.request.urlopen(request, timeout=15) as response:
                 while time.perf_counter() - started < 8:
                     chunk = response.read(1024 * 256)
                     if not chunk:
@@ -440,7 +442,8 @@ class MonitorApp(tk.Tk):
             elapsed = max(.1, time.perf_counter() - started)
             download_bps = downloaded * 8 / elapsed
         except Exception as exc:
-            notes.append(f"Download failed: {type(exc).__name__}")
+            code = getattr(exc, "code", None)
+            notes.append(f"Download failed: {type(exc).__name__}{f' {code}' if code else ''}")
 
         self.speedtest_queue.put(("progress", "Uploading sample data...", ping_ms, download_bps, None, downloaded, uploaded))
         try:
@@ -449,8 +452,12 @@ class MonitorApp(tk.Tk):
             attempts = 0
             while time.perf_counter() - started < 8 and attempts < 12:
                 attempts += 1
-                request = urllib.request.Request(f"{base}/__up", data=payload, method="POST")
-                request.add_header("Content-Type", "application/octet-stream")
+                request = urllib.request.Request(
+                    f"{base}/__up",
+                    data=payload,
+                    method="POST",
+                    headers={"User-Agent": "InternetUsageRecordBook/1.0",
+                             "Content-Type": "application/octet-stream"})
                 with urllib.request.urlopen(request, timeout=12) as response:
                     response.read(1024)
                 uploaded += len(payload)
@@ -461,7 +468,8 @@ class MonitorApp(tk.Tk):
             elapsed = max(.1, time.perf_counter() - started)
             upload_bps = uploaded * 8 / elapsed if uploaded else 0
         except Exception as exc:
-            notes.append(f"Upload failed: {type(exc).__name__}")
+            code = getattr(exc, "code", None)
+            notes.append(f"Upload failed: {type(exc).__name__}{f' {code}' if code else ''}")
 
         note = "; ".join(notes) if notes else "Cloudflare speed test"
         self.speedtest_queue.put(("done", note, ping_ms, download_bps, upload_bps, downloaded, uploaded))
@@ -479,8 +487,11 @@ class MonitorApp(tk.Tk):
             self.test_up.config(text=human_mbps(upload_bps) if upload_bps else "—")
             self.test_data.config(text=human_bytes(downloaded + uploaded))
             if kind == "done":
-                self.store.add_speed_test(ping_ms, download_bps, upload_bps, downloaded, uploaded, message)
-                self.speedtest_status.config(text=f"Finished. {message}", fg="#86efac" if download_bps or upload_bps else "#fca5a5")
+                if downloaded or uploaded or download_bps or upload_bps:
+                    self.store.add_speed_test(ping_ms, download_bps, upload_bps, downloaded, uploaded, message)
+                    self.speedtest_status.config(text=f"Finished. {message}", fg="#86efac")
+                else:
+                    self.speedtest_status.config(text=f"Speed test failed and was not saved. {message}", fg="#fca5a5")
                 self.speedtest_button.config(state="normal")
                 self.speedtest_running = False
             else:
